@@ -8,10 +8,13 @@ build_site.py — 把 Markdown 内容源构建为 GitHub Pages 静态网站（�
   - 中秋3天辅导计划_9月25-27日.md          -> docs/plan.html
   - 家长支持/家长英语速成指南_阅读与写作篇.md -> docs/parent-guide.html
   - 知识库/**/*.md                          -> docs/kb/**/*.html（镜像目录结构）
+  - 项目状态.json                           -> 首页横幅 / 待办 / 时间线（缺失则用内置默认值）
 """
+import json
 import re
 import shutil
 import html as html_mod
+from datetime import date
 from pathlib import Path
 
 from markdown_it import MarkdownIt
@@ -19,6 +22,7 @@ from markdown_it import MarkdownIt
 ROOT = Path(__file__).resolve().parent
 DOCS = ROOT / "docs"
 KB = ROOT / "知识库"
+STATUS_JSON = ROOT / "项目状态.json"
 
 MD = MarkdownIt("gfm-like").disable("linkify")
 
@@ -174,6 +178,70 @@ def render_md(md_path):
     return title, body
 
 
+def load_status():
+    """读取 项目状态.json；缺失或损坏时回退到内置默认值，保证构建不中断。"""
+    defaults = {
+        "当前阶段": {
+            "标签": "建库完成",
+            "横幅": ["📍 当前：知识库已建成，等待月考错题入库"],
+            "副标题": "用知识库积累词汇、错题与方法，陪伴申悦到 2028 年高考。",
+            "首页描述": "陪伴申悦到2028年高考的英语学习项目",
+        },
+        "待办": [],
+        "时间线": [],
+    }
+    if not STATUS_JSON.exists():
+        return defaults
+    try:
+        data = json.loads(STATUS_JSON.read_text(encoding="utf-8"))
+    except Exception as exc:
+        print("WARN 项目状态.json 解析失败，使用默认值:", exc)
+        return defaults
+    for key, fallback in defaults.items():
+        data.setdefault(key, fallback)
+    return data
+
+
+def count_cards():
+    """统计英语知识库卡片，自动反映建卡进度，避免首页数字与实际漂移。
+
+    规则：统计 知识库/英语 下的 .md，排除索引、模板、语料库与词汇表
+    （这些是参考材料而非知识卡，不计入「卡片」总数）。
+    """
+    en_dir = KB / "英语"
+    if not en_dir.exists():
+        return {"total": 0, "dims": {}, "corpus": 0}
+
+    dims = {}
+    corpus = 0
+    for src in en_dir.rglob("*.md"):
+        rel = src.relative_to(en_dir)
+        parts = rel.parts
+        # 语料库 / 词汇表：参考材料而非知识卡，另计。
+        # 这两类位于三级目录（素材与拓展/作文语料库、素材与拓展/词汇），故需检查所有层级。
+        if any(p in ("作文语料库", "词汇") for p in parts):
+            corpus += 1
+            continue
+        # 索引与卡片模板不算内容卡
+        if "索引" in src.name or src.name.startswith("0"):
+            continue
+        label = parts[0] if len(parts) > 1 else "素材与拓展"
+        dims[label] = dims.get(label, 0) + 1
+
+    total = sum(dims.values())
+    return {"total": total, "dims": dims, "corpus": corpus}
+
+
+def card_breakdown(counts):
+    """把各维度卡片数拼成「核心知识网络 3 + 典型题型与方法 4 + …」。"""
+    preferred = ["核心知识网络", "典型题型与方法", "易错警示与辨析",
+                 "概念检验", "素材与拓展"]
+    ordered = [d for d in preferred if d in counts["dims"]]
+    ordered += [d for d in sorted(counts["dims"]) if d not in preferred]
+    parts = [f"{d} {counts['dims'][d]}" for d in ordered]
+    return " + ".join(parts) if parts else "暂无卡片"
+
+
 def write(path, content):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
@@ -196,11 +264,43 @@ def main():
 
     # 首页打印包页数自动读取，避免与 PDF 实际页数漂移
     print_pages = " "
+    print_name = "中秋打印包_英语.pdf"
     try:
         from pypdf import PdfReader
-        print_pages = f" 共 {len(PdfReader(str(print_src / '中秋打印包_英语.pdf')).pages)} 页，"
+        print_pages = f" 共 {len(PdfReader(str(print_src / print_name)).pages)} 页，"
     except Exception:
         pass
+
+    # 卡片数与项目状态自动读取，避免首页数字/文案与实际漂移
+    counts = count_cards()
+    status = load_status()
+    stage = status["当前阶段"]
+    chips = "".join(f"\n<span class=\"chip\">{html_mod.escape(c)}</span>" for c in stage.get("横幅", []))
+    todo_items = status.get("待办", [])
+    todo_html = ""
+    if todo_items:
+        rows = "".join(
+            f"<tr><td>{html_mod.escape(str(t.get('标题', '')))}</td>"
+            f"<td>{html_mod.escape(str(t.get('说明', '')))}</td></tr>"
+            for t in todo_items
+        )
+        todo_html = (
+            '<div class="section-title">🔧 当前待办</div>'
+            '<div class="timeline"><table>'
+            '<tr><th>事项</th><th>说明</th></tr>'
+            f"{rows}</table></div>"
+        )
+    tl_rows = "".join(
+        f"<tr><td>{html_mod.escape(str(r.get('时间', '')))}</td>"
+        f"<td>{html_mod.escape(str(r.get('里程碑', '')))}</td></tr>"
+        for r in status.get("时间线", [])
+    )
+    timeline_html = (
+        '<div class="section-title">🗓️ 项目时间线</div>'
+        '<div class="timeline"><table>'
+        '<tr><th>时间</th><th>里程碑</th></tr>'
+        f"{tl_rows}</table></div>"
+    )
 
     n = 0
 
@@ -212,7 +312,7 @@ def main():
         (ROOT / "家长支持" / "家长提问卡_费曼回话题库.md", "parent-questions.html", "家长提问卡 · 费曼回话题库",
          "家长照原话问、看关键词打钩：语法12问+阅读完形11问+作文词汇7问，每天睡前15分钟"),
         (ROOT / "家长支持" / "错题入库速查_考后三步.md", "mistake-intake.html", "考后错题入库速查",
-         "月考后三步走：拍照→发给Kimi→查看失分分析，错题按词汇/语法/逻辑三型自动变卡片"),
+         "月考后三步走：拍照→发给AI→查看失分分析，错题按词汇/语法/逻辑三型自动变卡片"),
         (ROOT / "家长支持" / "长假专项复习设计框架.md", "holiday-framework.html", "长假专项复习设计框架",
          "英语小长假/长假专项复习通用模板：五步法 + 日拱四件 + 3天/7天日程模板，国庆专项按此生成"),
     ]
@@ -254,7 +354,7 @@ def main():
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{SITE_NAME}</title>
-<meta name="description" content="中秋假期备战高二第一次月考，并一路陪伴到2028年高考的英语学习项目">
+<meta name="description" content="{html_mod.escape(stage.get('首页描述', ''), quote=True)}">
 <link rel="stylesheet" href="assets/style.css">
 </head>
 <body>
@@ -264,46 +364,35 @@ def main():
 </div></header>
 
 <section class="hero">
-<span class="chip">📍 当前：中秋假期（9月25–27日）备战高二第一次月考</span>
-<span class="chip">🆕 已按广州三校真题修订：阅读理解为第一主线</span>
+{chips}
 <h1>把每一次"读不懂"，<br>变成一张讲得清楚的卡片</h1>
-<p class="sub">从中秋三天辅导出发，用知识库积累词汇、错题与方法，陪伴申悦到 2028 年高考。</p>
+<p class="sub">{html_mod.escape(stage.get('副标题', ''))}</p>
 </section>
 
 <section class="cards">
-<a class="card" href="print/中秋打印包_英语.pdf" download><div class="icon">🖨️</div><h3>中秋打印包 · 点击下载</h3>
+<a class="card" href="print/{print_name}" download><div class="icon">🖨️</div><h3>打印包 · 点击下载</h3>
 <p>A4{print_pages}四部分：语法与词汇过关 30 问（含答案）+ 高频易混词 30 组 + 作文句型速查 + 家长提问卡 30 问，打印店打开本页即可下载打印。</p></a>
 <a class="card" href="plan.html"><div class="icon">📅</div><h3>中秋 3 天英语辅导计划</h3>
 <p>9.25 真光卷摸底 + 语法地基 → 9.26 阅读主线突破 + 应用文机动 → 9.27 二中卷限时模拟与错题复盘，每天约 4 小时。</p></a>
 <a class="card" href="holiday-framework.html"><div class="icon">🏗️</div><h3>长假专项复习设计框架</h3>
-<p>中秋专项是首期实例：五步法 + 日拱四件 + 3天/7天模板。国庆专项（10.1–10.7）将在月考分析后按此生成。</p></a>
+<p>中秋专项是首期实例：五步法 + 日拱四件 + 3天/7天模板。下一期专项按此框架生成。</p></a>
 <a class="card" href="parent-guide.html"><div class="icon">👨‍👧</div><h3>家长英语速成指南 · 阅读与写作篇</h3>
 <p>多年没碰英语也能陪学：阅读"三问批改法"、词汇"两轮听写"、作文"三眼看稿"，零基础也能用。</p></a>
 <a class="card" href="kb/英语/素材与拓展/高二深化_英语_素材与拓展_广州三校高二上月考真题分析报告.html"><div class="icon">📊</div><h3>三校真题分析报告</h3>
 <p>2025.10 真光/执信/二中科学城月考真题逐题归纳：阅读+七选五是最大公约数，应用文三校全考，读后续写仅真光考。</p></a>
 <a class="card" href="kb/index.html"><div class="icon">📚</div><h3>英语知识库</h3>
-<p>11 张卡片：语法三大件 3 + 题型方法 4 + 易错 2 + 概念检验 1 + 真题分析 1，另有作文语料库 2 份 + 主题词汇表，张张可打印。</p></a>
+<p>{counts['total']} 张卡片：{html_mod.escape(card_breakdown(counts))}，另有作文语料库与词汇表共 {counts['corpus']} 份，张张可打印。</p></a>
 <a class="card" href="parent-questions.html"><div class="icon">🎤</div><h3>家长提问卡 · 30 问</h3>
 <p>您照原话问、看关键词打钩：每天睡前 15 分钟费曼回讲（中文讲文章、讲方法），零英语基础也能用。</p></a>
 <a class="card" href="kb/复盘追踪/艾宾浩斯复习日历_中秋起.html"><div class="icon">🗓️</div><h3>艾宾浩斯复习日历</h3>
-<p>按 1/2/4/7/15 天记忆曲线排好的打卡表（9.25–10.12），词汇表四大主题滚动，每天 10–20 分钟对抗遗忘。</p></a>
+<p>按 1/2/4/7/15 天记忆曲线排好的打卡表，词汇表四大主题滚动，每天 10–20 分钟对抗遗忘。</p></a>
 <a class="card" href="mistake-intake.html"><div class="icon">📥</div><h3>考后错题入库</h3>
-<p>月考后三步走：拍照 → 发给 Kimi → 收失分分析，错题按词汇型/语法型/逻辑型自动变卡片滚雪球。</p></a>
+<p>月考后三步走：拍照 → 发给 AI → 收失分分析，错题按词汇型/语法型/逻辑型自动变卡片滚雪球。</p></a>
 </section>
 
-<div class="section-title">🗓️ 项目时间线</div>
-<div class="timeline">
-<table>
-<tr><th>时间</th><th>里程碑</th></tr>
-<tr><td>9.19</td><td>知识库建库；入库广州三校（真光/执信/二中）月考真题并完成分析，确定阅读第一主线；首批 11 卡 + 语料库 3 份；中秋计划定稿</td></tr>
-<tr><td>9.25（周五）</td><td>Day 1：真光卷限时摸底 → 语法三大件过卡 + 概念检验 30 问</td></tr>
-<tr><td>9.26（周六）</td><td>Day 2：阅读四大题型 + 七选五卡扣法突破（执信卷）+ 机动：应用文（请求邮件）</td></tr>
-<tr><td>9.27（周日）</td><td>Day 3：二中卷限时模拟 → 逐题复盘 → 错题拍照入库</td></tr>
-<tr><td>9.28 当周</td><td>高二第一次月考 🎯</td></tr>
-<tr><td>考后</td><td>试卷拍照入库 → AI 分析失分（词汇/语法/逻辑三型）→ 更新状态表 → 每周回讲常态化</td></tr>
-<tr><td>10.1–10.7</td><td>国庆长假专项：按长假专项框架设计，主线待月考分析后确定</td></tr>
-</table>
-</div>
+{todo_html}
+
+{timeline_html}
 
 <div class="support-band"><div class="inner">
 <strong>给家长的话：</strong>您不需要会英语。您需要的一切都在<a href="parent-guide.html">《家长英语速成指南 · 阅读与写作篇》</a>里——
