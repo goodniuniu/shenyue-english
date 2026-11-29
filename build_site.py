@@ -11,9 +11,11 @@ build_site.py — 把 Markdown 内容源构建为 GitHub Pages 静态网站（�
   - 项目状态.json                           -> 首页横幅 / 待办 / 时间线（缺失则用内置默认值）
 """
 import json
+import os
 import re
 import shutil
 import html as html_mod
+import urllib.parse
 from datetime import date
 from pathlib import Path
 
@@ -74,6 +76,8 @@ main{max-width:820px;margin:0 auto;padding:2.2rem 1.4rem 4rem}
 .hero{max-width:960px;margin:0 auto;padding:3.2rem 1.4rem 1rem;text-align:center}
 .hero h1{font-size:2.1rem;margin:.2em 0}
 .hero p.sub{color:var(--muted);font-size:1.08rem;max-width:36em;margin:.6em auto}
+.hero p.stage-label{color:var(--brand);font-size:.95rem;font-weight:600;max-width:36em;margin:.35em auto 0;
+  background:var(--brand-soft);border-radius:10px;padding:.45em .9em}
 .chip{display:inline-block;background:var(--brand-soft);color:var(--brand);border-radius:999px;
   padding:.25em 1em;font-size:.92rem;margin:.15em}
 .cards{max-width:960px;margin:0 auto;padding:1.6rem 1.4rem;display:grid;gap:1rem;
@@ -114,6 +118,8 @@ NAV = """<nav class="site-nav">
 <a href="{base}parent-guide.html">家长速成指南</a>
 <a href="{base}holiday-framework.html">长假专项框架</a>
 <a href="{base}kb/index.html">知识库</a>
+<a href="{base}kb/复盘追踪/每周自测清单_2026-11-29.html">本周自测清单</a>
+<a href="{base}kb/复盘追踪/下周复习计划_11月30日-12月6日.html">下周计划</a>
 </nav>"""
 
 KATEX = """
@@ -134,9 +140,51 @@ def extract_title(text, fallback):
     return fallback
 
 
-def fix_links(html):
-    # 卡片间相对链接：xxx.md -> xxx.html（目录结构镜像，相对路径不变）
-    return re.sub(r'(?<=href=")([^"]+?)\.md(?=")', r"\1.html", html)
+def build_out_map(singles):
+    """建立「源 md 绝对路径 -> 输出 html 相对 docs 根的路径」映射。
+
+    站点输出结构与源码结构并不一致：
+      - 知识库/**/*.md      -> kb/**/*.html（镜像）
+      - 家长支持/xxx.md     -> xxx.html（提升到 docs 根，作为单页）
+      - 中秋3天辅导计划.md  -> plan.html（提升到 docs 根）
+    因此不能只把 .md 换成 .html，必须按真实输出位置重算相对路径。
+    """
+    out_map = {}
+    for src, out, _title, _desc in singles:
+        out_map[src.resolve()] = Path(out)
+    for src in sorted(KB.rglob("*.md")):
+        rel = src.relative_to(KB)
+        out_map[src.resolve()] = (Path("kb") / rel).with_suffix(".html")
+    return out_map
+
+
+def make_link_rewriter(src_md, out_rel, out_map):
+    """返回把渲染结果中的 href 重写到正确输出相对路径的函数。
+
+    做法：把 href 按「源 md 所在目录」解析成真实文件路径 → 查 out_map 得到输出位置
+    → 从当前页面的输出目录反算相对路径。指向站外的链接原样保留。
+    """
+    src_dir = src_md.parent
+    out_dir = out_rel.parent
+
+    def rewrite(href):
+        if href.startswith(("http://", "https://", "#", "mailto:", "data:")):
+            return href
+        decoded = urllib.parse.unquote(href)
+        try:
+            target = (src_dir / decoded).resolve()
+        except (OSError, ValueError):
+            return href
+        mapped = out_map.get(target)
+        if mapped is None:
+            return href
+        new_rel = os.path.relpath(mapped, out_dir).replace("\\", "/")
+        return urllib.parse.quote(new_rel, safe="/._-~()!*'")
+
+    def repl(match):
+        return 'href="' + rewrite(match.group(1)) + '"'
+
+    return lambda body: re.sub(r'href="([^"]+)"', repl, body)
 
 
 def page_html(title, body_html, base, desc="", extra_after=""):
@@ -171,10 +219,12 @@ def page_html(title, body_html, base, desc="", extra_after=""):
 """
 
 
-def render_md(md_path):
+def render_md(md_path, out_rel=None, out_map=None):
     text = md_path.read_text(encoding="utf-8")
     title = extract_title(text, md_path.stem)
-    body = fix_links(MD.render(text))
+    body = MD.render(text)
+    if out_map is not None and out_rel is not None:
+        body = make_link_rewriter(md_path, out_rel, out_map)(body)
     return title, body
 
 
@@ -316,12 +366,15 @@ def main():
         (ROOT / "家长支持" / "长假专项复习设计框架.md", "holiday-framework.html", "长假专项复习设计框架",
          "英语小长假/长假专项复习通用模板：五步法 + 日拱四件 + 3天/7天日程模板，国庆专项按此生成"),
     ]
+    # 建立源文件 -> 输出位置的映射，供链接重写使用
+    out_map = build_out_map(singles)
+
     extra_guide = '<button class="print-btn" onclick="window.print()">🖨️ 打印速查表</button>'
     for src, out, fb_title, desc in singles:
         if not src.exists():
             print("WARN missing:", src.name)
             continue
-        title, body = render_md(src)
+        title, body = render_md(src, Path(out), out_map)
         write(DOCS / out, page_html(title, body, "", desc,
                                     extra_after=(extra_guide if out.startswith("parent") else "")))
         n += 1
@@ -331,8 +384,9 @@ def main():
     print_card = '<button class="print-btn" onclick="window.print()">🖨️ 打印本页</button>'
     for src in sorted(KB.rglob("*.md")):
         rel = src.relative_to(KB)
-        out = (DOCS / "kb" / rel).with_suffix(".html")
-        title, body = render_md(src)
+        out_rel = (Path("kb") / rel).with_suffix(".html")
+        out = DOCS / out_rel
+        title, body = render_md(src, out_rel, out_map)
         # 页面位于 docs/kb/<rel>，base 需包含 kb/ 这一层：目录数 = len(rel.parts)
         base = "../" * len(rel.parts)
         html = page_html(title, body, base, f"知识库 · {title}",
@@ -367,6 +421,7 @@ def main():
 {chips}
 <h1>把每一次"读不懂"，<br>变成一张讲得清楚的卡片</h1>
 <p class="sub">{html_mod.escape(stage.get('副标题', ''))}</p>
+<p class="stage-label">当前阶段：{html_mod.escape(stage.get('标签', ''))}</p>
 </section>
 
 <section class="cards">
@@ -385,7 +440,11 @@ def main():
 <a class="card" href="parent-questions.html"><div class="icon">🎤</div><h3>家长提问卡 · 30 问</h3>
 <p>您照原话问、看关键词打钩：每天睡前 15 分钟费曼回讲（中文讲文章、讲方法），零英语基础也能用。</p></a>
 <a class="card" href="kb/复盘追踪/艾宾浩斯复习日历_中秋起.html"><div class="icon">🗓️</div><h3>艾宾浩斯复习日历</h3>
-<p>按 1/2/4/7/15 天记忆曲线排好的打卡表，词汇表四大主题滚动，每天 10–20 分钟对抗遗忘。</p></a>
+<p>按 1/2/4/7/15 天记忆曲线排好的打卡表，词汇表四大主题滚动，11.30 起为一起做题档：每天必做只有 20 分钟，家长陪着一起做真题。<b>每个材料都标好了原卷页码和答案页。</b></p></a>
+<a class="card" href="kb/复盘追踪/每周自测清单_2026-11-29.html"><div class="icon">🎯</div><h3>本周自测清单 · 一起做题版</h3>
+<p>40 问覆盖 10 张卡，本周必问 7 问；新问全是「现场题」——对着她当天刚做完的那道真题问，<b>每问都锚定了题号和页码</b>。另附带页码锚点的真光卷 V/G/L 错因靶子对照表，错题入库时直接查表归类。</p></a>
+<a class="card" href="kb/复盘追踪/下周复习计划_11月30日-12月6日.html"><div class="icon">✅</div><h3>下周复习计划（一起做题档）</h3>
+<p>她做、家长陪：每天陪做题 20 分钟，最后 5 分钟她讲给家长听。<b>已补页码速查表、按真题 PDF 逐条核对过</b>——家长照着翻页就行，不用自己找题。打卡改成在微信上给 AI 发一条消息；错题只要拍 3 道，不用整卷。</p></a>
 <a class="card" href="mistake-intake.html"><div class="icon">📥</div><h3>考后错题入库</h3>
 <p>月考后三步走：拍照 → 发给 AI → 收失分分析，错题按词汇型/语法型/逻辑型自动变卡片滚雪球。</p></a>
 </section>
